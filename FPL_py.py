@@ -129,6 +129,37 @@ def fetch_classic_league_standings(league_id):
     except requests.exceptions.RequestException:
         return None
 
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_players_consistency(player_ids_tuple, pos_map_items):
+    """
+    Równolegle pobiera historię ostatnich 8 występów z API FPL dla aktywnych graczy
+    i wylicza Wskaźnik Powtarzalności (% meczów ze zwrotem >= 5 pkt dla pola / >= 4 pkt dla GKP).
+    """
+    pos_map = dict(pos_map_items)
+    session = get_http_session()
+
+    def _get_one(pid):
+        url = f"https://fantasy.premierleague.com/api/element-summary/{pid}/"
+        try:
+            r = session.get(url, timeout=6)
+            if r.status_code != 200:
+                return pid, 50
+            hist = r.json().get("history", [])
+            played = [h.get("total_points", 0) for h in hist if h.get("minutes", 0) > 0]
+            if not played:
+                return pid, 0
+            recent = played[-8:]
+            threshold = 4 if pos_map.get(pid) == "GKP" else 5
+            hits = sum(1 for pts in recent if pts >= threshold)
+            pct = int(round((hits / len(recent)) * 100))
+            return pid, pct
+        except Exception:
+            return pid, 50
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = dict(pool.map(_get_one, player_ids_tuple))
+    return results
+
 def get_current_gameweek(raw_data):
     for event in raw_data['events']:
         if event['is_current']:
@@ -287,11 +318,18 @@ def prepare_players_dataframe(raw_data, fixture_df):
         else:
             players_df[sp_col] = 99
 
+    # Wskaźnik Powtarzalności (% meczów ze zwrotem >= 5 pkt / >= 4 pkt dla GKP z ostatnich 8 występów)
+    active_mask = players_df['minutes'] >= 90
+    active_ids = tuple(players_df.loc[active_mask, 'id'].tolist())
+    pos_items = tuple(zip(players_df['id'].tolist(), players_df['position'].tolist()))
+    consistency_map = fetch_players_consistency(active_ids, pos_items)
+    players_df['consistency_pct'] = players_df['id'].map(consistency_map).fillna(0).astype(int)
+
     players_df = pd.merge(players_df, fixture_df, on='team', how='left')
 
     selected_columns = [
         'id', 'web_name', 'club', 'position', 'price', 'total_points',
-        'minutes', 'starts', 'form', 'expected_goals', 'expected_assists',
+        'minutes', 'starts', 'form', 'consistency_pct', 'expected_goals', 'expected_assists',
         'expected_goal_involvements', 'expected_goals_conceded', 'threat', 'creativity', 'bps',
         'penalties_order', 'corners_and_indirect_freekicks_order', 'direct_freekicks_order',
         'next_fixtures', 'games_count', 'lookahead_window', 'att_fixture_mult', 'def_fixture_mult',
@@ -393,7 +431,12 @@ def calculate_custom_score(df, current_gw=15, live_df=None, w_xgi=6.0, w_form=0.
     avail_mult = np.where(chance == 75.0, 0.75, 1.0)
     unavailable = np.isin(status, ['i', 's', 'u']) | (chance < 75.0) | (reliability == 0.0)
 
-    final_score = np.where(unavailable, 0.0, raw_score * df['minutes_reliability'].to_numpy() * avail_mult)
+    # Brak podwójnego karania za słabe mecze (niska forma już obniża bazę);
+    # premia (max +4%) działa wyłącznie dla graczy regularnie dowożących zwroty (> 50%)
+    consistency_arr = df['consistency_pct'].to_numpy(dtype=float) if 'consistency_pct' in df.columns else np.full(len(df), 50.0)
+    consistency_mult = 1.0 + np.maximum(0.0, (consistency_arr - 50.0) / 50.0) * 0.04
+
+    final_score = np.where(unavailable, 0.0, raw_score * df['minutes_reliability'].to_numpy() * avail_mult * consistency_mult)
     final_score = np.where(final_score > 8.0, 8.0 + (final_score - 8.0) * 0.45, final_score)
 
     df['custom_score'] = np.round(final_score, 2)
@@ -1383,7 +1426,10 @@ def main():
                 elif att_m >= 1.03:
                     reasons.append(f"🆚 Korzystny rywal: **{opp_txt}** (mnożnik ataku **x{att_m:.2f}**)")
 
-                # 4. Aktualna forma oraz ostatni występ
+                # 4. Powtarzalność oraz aktualna forma
+                cons_pct = int(cand_row.get('consistency_pct', 0))
+                if cons_pct >= 60:
+                    reasons.append(f"🔁 Wysoka powtarzalność (**{cons_pct}%** ostatnich meczów ze zwrotem ≥5 pkt)")
                 if cand_row['form'] >= 6.5:
                     reasons.append(f"📈 Świetna forma w ostatnich kolejkach (**{cand_row['form']:.1f} pkt/m**)")
                 if cand_row.get('live_minutes', 0) >= 80 and cand_row.get('live_points', 0) >= 7:
@@ -1421,7 +1467,8 @@ def main():
                             st.markdown(
                                 f"🎯 Prognoza (GW{start_gw}): **`{cand['cap_gw_score']:.2f} pkt`** &rarr; z opaską (2x): **`{cand['cap_gw_score']*2:.1f} pkt`**\n\n"
                                 f"🚀 Potencjał na eksplozję punktów: **{ceiling_label}**\n\n"
-                                f"⏱️ Pewność gry w 1. składzie: **`{play_prob_pct}%`** | 🆚 Rywal w GW{start_gw}: **{cand['cap_gw_fixture']}**\n\n"
+                                f"⏱️ Pewność gry w 1. składzie: **`{play_prob_pct}%`** | 🔁 Powtarzalność: **`{int(cand.get('consistency_pct', 0))}%`**\n\n"
+                                f"🆚 Rywal w GW{start_gw}: **{cand['cap_gw_fixture']}**\n\n"
                                 f"**Dlaczego warto rozważyć:**\n{reasons_bullets}"
                             )
             
@@ -1432,7 +1479,7 @@ def main():
             pred_col_label = f"Prognoza ({gw_range_label})" if lookahead_gws == 1 else f"Śr. prognoza ({gw_range_label})"
             display_squad = my_squad[[
                 'rola', 'web_name', 'club', 'position', 'curr_gw_fixture', 'live_minutes',
-                'curr_gw_pred', 'effective_curr_pred', 'effective_live_pts', 'live_vs_pred_diff',
+                'consistency_pct', 'curr_gw_pred', 'effective_curr_pred', 'effective_live_pts', 'live_vs_pred_diff',
                 'next_fixtures', 'custom_score'
             ]].rename(columns={
                 'rola': 'Rola',
@@ -1441,6 +1488,7 @@ def main():
                 'position': 'Poz.',
                 'curr_gw_fixture': f'Mecz GW{current_gw}',
                 'live_minutes': f'Min. (GW{current_gw})',
+                'consistency_pct': 'Powtarz. (%)',
                 'curr_gw_pred': 'Prognoza (1x)',
                 'effective_curr_pred': f'Prognoza GW{current_gw} (z C)',
                 'effective_live_pts': 'Pkt LIVE',
@@ -2068,7 +2116,7 @@ def main():
 
         cols_to_show = [
             'web_name', 'club', 'position', 'price', 'total_points',
-            'minutes_reliability', 'form', 'xGI_per_90', 'next_fixtures', 'custom_score'
+            'minutes_reliability', 'consistency_pct', 'form', 'xGI_per_90', 'next_fixtures', 'custom_score'
         ]
         if lookahead_gws > 1:
             cols_to_show.append('total_window_pts')
@@ -2076,7 +2124,8 @@ def main():
 
         rename_map = {
             'web_name': 'Piłkarz', 'club': 'Klub', 'position': 'Poz.', 'price': 'Cena (£m)',
-            'total_points': 'Pkt', 'minutes_reliability': 'Pewność min.', 'form': 'Forma', 'xGI_per_90': 'xGI/90 (wygł.)',
+            'total_points': 'Pkt', 'minutes_reliability': 'Pewność min.', 'consistency_pct': 'Powtarz. (%)',
+            'form': 'Forma', 'xGI_per_90': 'xGI/90 (wygł.)',
             'next_fixtures': f'Terminarz ({gw_range_label})',
             'custom_score': f'Prognoza ({gw_range_label})' if lookahead_gws == 1 else f'Śr. pkt/mecz ({gw_range_label})',
             'total_window_pts': f'Suma pkt ({gw_range_label})',
@@ -2142,7 +2191,7 @@ def main():
 
         league_cols = [
             'web_name', 'club', 'position', 'price', 'next_fixtures',
-            'minutes_reliability', 'xGI_per_90', 'captain_ceiling',
+            'minutes_reliability', 'consistency_pct', 'xGI_per_90', 'captain_ceiling',
             'custom_score', 'live_minutes', 'live_points', 'diff_live_pred'
         ]
         if start_gw != current_gw or lookahead_gws > 1:
@@ -2155,6 +2204,7 @@ def main():
             'price': 'Cena (£m)',
             'next_fixtures': f'Mecz GW{current_gw}',
             'minutes_reliability': 'Pewność min.',
+            'consistency_pct': 'Powtarz. (%)',
             'xGI_per_90': 'xGI/90',
             'captain_ceiling': 'Sufit (C)',
             'custom_score': f'Prognoza GW{current_gw}',
