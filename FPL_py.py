@@ -87,6 +87,11 @@ def get_current_gameweek(raw_data):
 # =====================================================================
 
 def analyze_teams_and_fixtures(fixtures_data, teams_df, next_gw, lookahead=3, form_window=3):
+    """
+    Hybrydowy model oceny klubów (60% klasa sezonowa + 40% forma ważona z ostatnich N meczów)
+    oraz lustrzane mnożniki meczu (Zero-Sum): oczekiwane gole Drużyny A wprost definiują
+    zarówno mnożnik ataku Drużyny A, jak i mnożnik obrony rywala B.
+    """
     fixtures_df = pd.DataFrame(fixtures_data)
     team_map = dict(zip(teams_df['id'], teams_df['short_name']))
     
@@ -98,33 +103,57 @@ def analyze_teams_and_fixtures(fixtures_data, teams_df, next_gw, lookahead=3, fo
 
     team_stats = {}
     for team_id in teams_df['id']:
-        team_matches = finished[(finished['team_h'] == team_id) | (finished['team_a'] == team_id)].tail(form_window)
-        n_matches = len(team_matches)
-        if n_matches == 0:
-            team_stats[team_id] = {'gf_avg': 1.4, 'ga_avg': 1.4}
+        all_team_matches = finished[(finished['team_h'] == team_id) | (finished['team_a'] == team_id)]
+        n_all = len(all_team_matches)
+        if n_all == 0:
+            team_stats[team_id] = {
+                'season_gf': 1.4, 'season_ga': 1.4,
+                'eff_gf': 1.4, 'eff_ga': 1.4
+            }
             continue
-            
-        # ULEPSZENIE #1: Ważenie ostatnich meczów z zanikaniem wykładniczym (najnowszy mecz ma największą wagę)
-        # Np. dla 3 meczów: [0.20, 0.30, 0.50] -> najświeższy wynik waży 50%!
-        raw_weights = [1.45 ** i for i in range(n_matches)]
+
+        # 1. Baza sezonowa (wszystkie dotychczas rozegrane mecze w sezonie)
+        s_gf, s_ga = 0.0, 0.0
+        for _, m in all_team_matches.iterrows():
+            if m['team_h'] == team_id:
+                s_gf += m['team_h_score']
+                s_ga += m['team_a_score']
+            else:
+                s_gf += m['team_a_score']
+                s_ga += m['team_h_score']
+        season_gf = s_gf / n_all
+        season_ga = s_ga / n_all
+
+        # 2. Forma krótkoterminowa (ostatnie 'form_window' meczów z ważeniem wykładniczym)
+        recent_matches = all_team_matches.tail(form_window)
+        n_recent = len(recent_matches)
+        raw_weights = [1.45 ** i for i in range(n_recent)]
         total_weight = sum(raw_weights)
-        
-        weighted_gf, weighted_ga = 0.0, 0.0
-        for idx, (_, m) in enumerate(team_matches.iterrows()):
+
+        recent_gf, recent_ga = 0.0, 0.0
+        for idx, (_, m) in enumerate(recent_matches.iterrows()):
             w = raw_weights[idx] / total_weight
             if m['team_h'] == team_id:
-                weighted_gf += m['team_h_score'] * w
-                weighted_ga += m['team_a_score'] * w
+                recent_gf += m['team_h_score'] * w
+                recent_ga += m['team_a_score'] * w
             else:
-                weighted_gf += m['team_a_score'] * w
-                weighted_ga += m['team_h_score'] * w
-                
+                recent_gf += m['team_a_score'] * w
+                recent_ga += m['team_h_score'] * w
+
+        # 3. Hybryda (60% klasa sezonowa + 40% forma krótkoterminowa) + lekkie wygładzenie bayesowskie
+        blended_gf = (0.60 * season_gf) + (0.40 * recent_gf)
+        blended_ga = (0.60 * season_ga) + (0.40 * recent_ga)
+        eff_gf = (blended_gf * 6.0 + 1.4 * 1.5) / 7.5
+        eff_ga = (blended_ga * 6.0 + 1.4 * 1.5) / 7.5
+
         team_stats[team_id] = {
-            'gf_avg': weighted_gf,
-            'ga_avg': weighted_ga
+            'season_gf': season_gf,
+            'season_ga': season_ga,
+            'eff_gf': eff_gf,
+            'eff_ga': eff_ga
         }
 
-    league_avg_goals = sum(s['gf_avg'] for s in team_stats.values()) / len(team_stats)
+    league_avg_goals = sum(s['eff_gf'] for s in team_stats.values()) / len(team_stats)
     if league_avg_goals == 0:
         league_avg_goals = 1.4
 
@@ -133,11 +162,8 @@ def analyze_teams_and_fixtures(fixtures_data, teams_df, next_gw, lookahead=3, fo
         team_upcoming = upcoming[(upcoming['team_h'] == team_id) | (upcoming['team_a'] == team_id)]
         opponents_list, att_multipliers, def_multipliers = [], [], []
         
-        own_ga = max(team_stats[team_id]['ga_avg'], 0.5)
-        own_def_strength = min(max(league_avg_goals / own_ga, 0.75), 1.35)
-        
-        own_gf = max(team_stats[team_id]['gf_avg'], 0.5)
-        own_att_strength = min(max(own_gf / league_avg_goals, 0.75), 1.35)
+        own_eff_gf = team_stats[team_id]['eff_gf']
+        own_eff_ga = team_stats[team_id]['eff_ga']
         
         for _, m in team_upcoming.iterrows():
             is_home = (m['team_h'] == team_id)
@@ -146,15 +172,24 @@ def analyze_teams_and_fixtures(fixtures_data, teams_df, next_gw, lookahead=3, fo
             venue = "(H)" if is_home else "(A)"
             opponents_list.append(f"{opp_name}{venue}")
             
-            home_adv = 1.08 if is_home else 0.92
-            
-            opp_ga = max(team_stats[opp_id]['ga_avg'], 0.6)
-            raw_att = (opp_ga / league_avg_goals) * (0.6 + 0.4 * own_att_strength) * home_adv
-            att_ease = min(max(raw_att, 0.70), 1.35)
-            
-            opp_gf = max(team_stats[opp_id]['gf_avg'], 0.6)
-            raw_def = (league_avg_goals / opp_gf) * (0.5 + 0.5 * own_def_strength) * home_adv
-            def_ease = min(max(raw_def, 0.70), 1.35)
+            opp_eff_gf = team_stats[opp_id]['eff_gf']
+            opp_eff_ga = team_stats[opp_id]['eff_ga']
+
+            # Atut własnego boiska (+8% dla gospodarzy, -8% dla gości)
+            own_home_adv = 1.08 if is_home else 0.92
+            opp_home_adv = 0.92 if is_home else 1.08
+
+            # LUSTRZANE OCZEKIWANE BRAMKI W MECZU (lambda):
+            # 1. Ile bramek strzeli NASZA drużyna (średnia naszego ataku i dziurawości obrony rywala)
+            expected_goals_for = ((own_eff_gf + opp_eff_ga) / 2.0) * own_home_adv
+            raw_att = expected_goals_for / league_avg_goals
+            att_ease = min(max(raw_att, 0.72), 1.35)
+
+            # 2. Ile bramek strzeli RYWAL (średnia ataku rywala i dziurawości NASZEJ obrony)
+            # Im mniej bramek oczekujemy po rywalu, tym WYŻSZY nasz mnożnik obrony (dokładna odwrotność!)
+            expected_goals_against = ((opp_eff_gf + own_eff_ga) / 2.0) * opp_home_adv
+            raw_def = league_avg_goals / max(expected_goals_against, 0.55)
+            def_ease = min(max(raw_def, 0.72), 1.35)
             
             att_multipliers.append(att_ease)
             def_multipliers.append(def_ease)
@@ -171,8 +206,10 @@ def analyze_teams_and_fixtures(fixtures_data, teams_df, next_gw, lookahead=3, fo
             'next_fixtures': ", ".join(opponents_list) if opponents_list else "BRAK MECZÓW",
             'att_fixture_mult': round(avg_att_mult, 2),
             'def_fixture_mult': round(avg_def_mult, 2),
-            'team_gf_recent': round(team_stats[team_id]['gf_avg'], 2),
-            'team_ga_recent': round(team_stats[team_id]['ga_avg'], 2)
+            'season_gf': round(team_stats[team_id]['season_gf'], 2),
+            'season_ga': round(team_stats[team_id]['season_ga'], 2),
+            'eff_gf': round(team_stats[team_id]['eff_gf'], 2),
+            'eff_ga': round(team_stats[team_id]['eff_ga'], 2)
         })
         
     return pd.DataFrame(fixture_analysis)
@@ -1424,15 +1461,20 @@ def main():
 
     # ZAKŁADKA 6: SIŁA DRUŻYN I TERMINARZ
     with tab6:
-        st.subheader(f"Forma ofensywna i defensywna klubów (ostatnie {form_window} m.) — Ocena pod {gw_range_label}")
-        st.caption("Mnożnik > 1.00 oznacza sprzyjający kalendarz; < 1.00 oznacza trudnych rywali.")
+        st.subheader(f"Hybrydowa siła klubów (60% sezon + 40% forma z {form_window} m.) — Ocena pod {gw_range_label}")
+        st.caption(
+            "Mnożnik > 1.00 oznacza sprzyjający mecz; < 1.00 oznacza trudne zadanie. "
+            "Mnożniki są lustrzane: wysoki Mnożnik Ataku Drużyny A zawsze obniża Mnożnik Obrony jej rywala B."
+        )
         display_teams = fixture_analysis_df[[
-            'club_name', 'next_fixtures', 'team_gf_recent', 'team_ga_recent', 'att_fixture_mult', 'def_fixture_mult'
+            'club_name', 'next_fixtures', 'season_gf', 'eff_gf', 'season_ga', 'eff_ga', 'att_fixture_mult', 'def_fixture_mult'
         ]].sort_values(by='att_fixture_mult', ascending=False).rename(columns={
             'club_name': 'Klub',
             'next_fixtures': f'Terminarz ({gw_range_label})',
-            'team_gf_recent': f'Śr. goli strzelonych ({form_window}m)',
-            'team_ga_recent': f'Śr. goli straconych ({form_window}m)',
+            'season_gf': 'Gole/m (sezon)',
+            'eff_gf': f'Siła ataku (hybryda {form_window}m)',
+            'season_ga': 'Stracone/m (sezon)',
+            'eff_ga': f'Stracone (hybryda {form_window}m)',
             'att_fixture_mult': f'Mnożnik Ataku ({gw_range_label})',
             'def_fixture_mult': f'Mnożnik Obrony ({gw_range_label})'
         })
