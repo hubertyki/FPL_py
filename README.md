@@ -1,44 +1,54 @@
 FPL_py
 
-Narzędzie analityczne i asystent do gry Fantasy Premier League (FPL) napisany w Pythonie z wykorzystaniem biblioteki Streamlit. Aplikacja pobiera dane z publicznego REST API Premier League, wylicza własne prognozy punktowe (xPts) dla zawodników, pozwala śledzić wyniki składu w trakcie trwającej kolejki oraz ocenia jego potencjał względem optymalnego zestawienia AI.
+Narzędzie analityczne i osobisty asystent do gry Fantasy Premier League (FPL) napisany w Pythonie z wykorzystaniem biblioteki Streamlit. Aplikacja pobiera dane w czasie rzeczywistym z publicznego REST API Premier League, wylicza własne prognozy punktowe (xPts) dla zawodników, pozwala śledzić wyniki składu oraz mini-ligi na żywo i ocenia jego potencjał względem wyniku maksymalnego kolejki.
 
 Funkcjonalności
 
-Podgląd kolejki na żywo: wizualizacja pierwszego składu oraz ławki rezerwowych w układzie boiska, zliczanie punktów, minut oraz bonusów w czasie rzeczywistym, a także porównanie bieżącego dorobku z prognozą przedmeczową.
+Twój Skład & Podgląd kolejki na żywo:
 
-Skład Idealny i Ocena Składu AI (Team Rating):
+Wizualizacja pierwszego składu oraz ławki rezerwowych w układzie boiska (Pitch View), zliczanie punktów, minut oraz bonusów w czasie rzeczywistym i porównywanie bieżącego dorobku z prognozą przedmeczową.
 
-Dwuetapowy algorytm optymalizacyjny układający najmocniejszą 15-stkę (z uwzględnieniem budżetu £100.0m, limitu 3 graczy z jednego klubu, doboru optymalnej formacji oraz opaski kapitana), priorytetyzujący wyjściową jedenastkę, a pozostałe środki inwestujący w jakość ławki rezerwowych.
+Asystent Kapitana (C): wybór top 3 kandydatów na pojedynczą najbliższą kolejkę z automatycznym uzasadnieniem (wykonywanie rzutów karnych i stałych fragmentów, xG/90, forma oraz trudność konkretnego rywala).
 
-Hybrydowy model działania: przed startem kolejki bazuje na prognozach przedmeczowych, a w trakcie spotkań dynamicznie aktualizuje się o rzeczywiste zdobycze z boiska.
+Przełącznik drużyn: szybki wybór obserwowanych składów po nazwie drużyny i menedżera z trwałym zapamiętywaniem w adresie URL oraz pamięci przeglądarki.
 
-Wskaźnik Rating AI (%) na żywo porównujący przewidywany dorobek wyjściowej jedenastki użytkownika względem sufitu punktowego Składu Idealnego.
+Skład Idealny & Wynik Maksymalny (High Score %):
 
-Model predykcyjny (xPts):
+Dwuetapowy algorytm optymalizacyjny układający najmocniejszą 15-stkę w budżecie £100.0m (z uwzględnieniem limitu 3 graczy z jednego klubu, doboru optymalnej formacji oraz opaski kapitana), priorytetyzujący wyjściową jedenastkę, a pozostałe środki inwestujący w jakość ławki rezerwowych.
 
-Wygładzanie bayesowskie statystyk xG/90, xA/90, BPS/90 oraz wskaźników ICT (Threat, Creativity, xGC) w celu ograniczenia wpływu małej próbki minut.
+Hybrydowy model działania: przed startem kolejki wyznacza prognozowany High Score, a w trakcie spotkań dynamicznie aktualizuje się o realne zdobycze z boiska.
 
-Ważenie wykładnicze formy drużyn z ostatnich rozegranych spotkań.
+Wskaźnik Potencjał / Wynik vs Max (%) określający, jaki procent maksymalnego możliwego wyniku w danej kolejce stanowi skład użytkownika.
 
-Osobne mnożniki trudności terminarza dla formacji ofensywnych i defensywnych z uwzględnieniem gry u siebie oraz na wyjeździe.
+Centrum Meczowe:
 
-Wskaźnik pewności gry (minutes_reliability) bazujący na liczbie minut w sezonie, wyjściach w pierwszym składzie oraz ostatnim występie.
+Szczegółowa analiza wybranego spotkania kolejki (Gospodarze vs Goście) z rozróżnieniem statusu meczu (przed meczem, na żywo, weryfikacja bonusów, zakończony), prognozą xPts dla wyjściowych jedenastek oraz śledzeniem rezerwowych wchodzących z ławki.
 
-Wybór kapitana: szacowanie maksymalnego potencjału punktowego w pojedynczym meczu na podstawie xG/90, wskaźnika Threat oraz trudności rywala.
+Rekomendacje Transferowe & Zastępstwa 1:1:
 
-Analiza transferowa: wyszukiwanie zamienników z uwzględnieniem dostępnego budżetu oraz limitu maksymalnie 3 zawodników z jednego klubu, w tym zestawienie 1:1 dla każdego z 15 miejsc w składzie.
+Radar Najsłabszych Ogniw: automatyczna diagnoza problemów w składzie (kontuzje, zawieszenia, Blank GW, utrata minut, trudny terminarz) oraz rekomendacja pojedynczych i podwójnych transferów w ramach budżetu.
 
-Weryfikacja ligowa: zbiorcza tabela dla wszystkich zawodników Premier League zestawiająca prognozę modelu z rzeczywistymi punktami zdobytymi w bieżącej kolejce.
+Matryca 1:1: zestawienie każdego z 15 miejsc w składzie z trzema najlepszymi zamiennikami z rynku.
+
+Analiza Mini-Ligi:
+
+Tabela klasycznej mini-ligi na żywo z równoległym pobieraniem składów uczestników (ThreadPoolExecutor), wyliczaniem punktów LIVE w bieżącej kolejce, prognozy przedmeczowej (xPts), bilansu szczęścia (+/-) oraz aktualnej straty do lidera.
+
+Model predykcyjny (xPts) & Weryfikacja Ligi:
+
+Wektoryzowany (NumPy) silnik obliczeniowy z wygładzaniem bayesowskim xG/90, xA/90, BPS/90 i ICT, premią za rzuty karne i stałe fragmenty gry, obsługą podwójnych kolejek (DGW) oraz lustrzanymi mnożnikami trudności rywali.
+
+Pełny ranking rynku oraz zbiorcza weryfikacja wszystkich piłkarzy Premier League (Prognoza vs LIVE).
 
 Technologie
 
 Python 3.10+
 
-pandas — przetwarzanie i agregacja danych
+pandas & numpy — zwektoryzowane przetwarzanie i agregacja danych
 
-requests — komunikacja z API FPL
+requests — komunikacja z API FPL (sesja HTTP Keep-Alive)
 
-streamlit — interfejs webowy
+streamlit — interaktywny dashboard webowy
 
 Uruchomienie lokalne
 
