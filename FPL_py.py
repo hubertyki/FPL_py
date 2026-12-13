@@ -1076,9 +1076,10 @@ def main():
     st.divider()
 
     # --- ZAKŁADKI GŁÓWNE ---
-    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    tab1, tab2, tab_match, tab3, tab4, tab5, tab6, tab7 = st.tabs([
         "👕 Twój Skład (Boisko i Kapitan)",
         "🏆 Skład Idealny & Ocena AI",
+        "🏟️ Centrum Meczowe",
         "🔄 Rekomendacje Transferowe",
         "🎯 Zastępstwa 1:1 (15 Miejsc)",
         "📊 Ranking Rynku",
@@ -1300,6 +1301,232 @@ def main():
                 st.dataframe(ideal_table, use_container_width=True, hide_index=True)
         else:
             st.warning("Brak wystarczających danych do wyznaczenia składu idealnego dla wybranej kolejki.")
+
+    # ZAKŁADKA NOWA: CENTRUM MECZOWE (WYBÓR POJEDYNKU Z KOLEJKI: PROGNOZA VS LIVE)
+    with tab_match:
+        st.subheader("🏟️ Centrum Meczowe — Analiza pojedynku (Prognoza vs LIVE)")
+        st.caption(
+            "Wybierz kolejkę oraz konkretne spotkanie, aby porównać pełne składy obu drużyn, "
+            "przewidywane punkty (xPts) oraz faktyczne występy (w tym rezerwowych wchodzących z ławki)."
+        )
+
+        fixtures_all_df = pd.DataFrame(fixtures_data)
+        team_full_map = dict(zip(teams_df['id'], teams_df['name']))
+        team_short_map = dict(zip(teams_df['id'], teams_df['short_name']))
+
+        mc_col1, mc_col2 = st.columns([1, 3])
+        with mc_col1:
+            match_gw = st.number_input(
+                "Wybierz Gameweek",
+                min_value=1,
+                max_value=38,
+                value=current_gw,
+                step=1,
+                key="match_center_gw"
+            )
+
+        gw_matches = fixtures_all_df[fixtures_all_df['event'] == match_gw].sort_values(by='kickoff_time').copy()
+
+        if gw_matches.empty:
+            st.warning(f"Brak zaplanowanych meczów dla GW{match_gw}.")
+        else:
+            def get_match_status_info(m_row):
+                """
+                Rozróżnia 4 rzeczywiste stany meczu w API FPL:
+                - Zakończony (oficjalnie + bonusy)
+                - Zakończony (oczekuje na zatwierdzenie bonusów / finished_provisional)
+                - W trakcie LIVE
+                - Przed meczem (z godziną startu)
+                """
+                is_fin = bool(m_row.get('finished'))
+                is_prov = bool(m_row.get('finished_provisional'))
+                is_started = bool(m_row.get('started'))
+
+                h_sc = int(m_row['team_h_score']) if pd.notna(m_row.get('team_h_score')) else 0
+                a_sc = int(m_row['team_a_score']) if pd.notna(m_row.get('team_a_score')) else 0
+
+                # Zabezpieczenie czasowe: jeśli minęło ponad 125 min od startu, mecz na pewno już się skończył
+                kickoff_passed_over_2h = False
+                ko_str = m_row.get('kickoff_time')
+                if pd.notna(ko_str) and ko_str:
+                    try:
+                        ko_dt = pd.to_datetime(ko_str, utc=True)
+                        now_utc = pd.Timestamp.now(tz='UTC')
+                        if (now_utc - ko_dt).total_seconds() > 125 * 60:
+                            kickoff_passed_over_2h = True
+                    except Exception:
+                        pass
+
+                if is_fin:
+                    return f"{h_sc}:{a_sc} (Zakończony)", "✅ ZAKOŃCZONY", "#adb5bd", True
+                elif is_prov or (is_started and kickoff_passed_over_2h):
+                    return f"{h_sc}:{a_sc} (Zakończony • weryfikacja bonusów)", "✅ ZAKOŃCZONY (WERYFIKACJA BONUSÓW)", "#00ff87", True
+                elif is_started:
+                    return f"{h_sc}:{a_sc} (🔴 W TRAKCIE LIVE)", "🔴 W TRAKCIE NA ŻYWO", "#ff4d6d", True
+                else:
+                    ko_label = "Przed meczem"
+                    if pd.notna(ko_str) and ko_str:
+                        try:
+                            ko_local = pd.to_datetime(ko_str, utc=True).tz_convert('Europe/Warsaw')
+                            ko_label = f"Przed meczem • {ko_local.strftime('%d.%m %H:%M')}"
+                        except Exception:
+                            pass
+                    return ko_label, f"🕒 {ko_label.upper()}", "#02efff", False
+
+            match_options = {}
+            for _, m_row in gw_matches.iterrows():
+                h_name = team_full_map.get(m_row['team_h'], "Gospodarz")
+                a_name = team_full_map.get(m_row['team_a'], "Gość")
+                h_short = team_short_map.get(m_row['team_h'], "HOM")
+                a_short = team_short_map.get(m_row['team_a'], "AWY")
+
+                status_str, _, _, _ = get_match_status_info(m_row)
+                label = f"{h_name} ({h_short}) vs {a_name} ({a_short}) — {status_str}"
+                match_options[label] = m_row
+
+            with mc_col2:
+                selected_match_label = st.selectbox(
+                    f"Wybierz mecz z kolejki GW{match_gw} ({len(match_options)} spotkań)",
+                    options=list(match_options.keys()),
+                    key="match_center_fixture"
+                )
+
+            sel_match = match_options[selected_match_label]
+            _, banner_status_badge, banner_status_color, match_started_flag = get_match_status_info(sel_match)
+            home_id = sel_match['team_h']
+            away_id = sel_match['team_a']
+            home_short = team_short_map.get(home_id, "HOM")
+            away_short = team_short_map.get(away_id, "AWY")
+            home_full = team_full_map.get(home_id, home_short)
+            away_full = team_full_map.get(away_id, away_short)
+
+            # Przeliczamy prognozy i mnożniki dokładnie pod wybraną kolejkę match_gw
+            mc_fix_df = analyze_teams_and_fixtures(
+                fixtures_data, teams_df, match_gw, lookahead=1, form_window=form_window
+            )
+            mc_players_base = prepare_players_dataframe(raw_data, mc_fix_df)
+            mc_live_ref = live_df if match_gw == current_gw else fetch_live_gameweek_points(match_gw)
+            mc_players_scored = calculate_custom_score(
+                mc_players_base, current_gw=current_gw, live_df=mc_live_ref, w_xgi=w_xgi, w_form=w_form, w_fixture=w_fixture
+            )
+
+            if mc_live_ref is not None and not mc_live_ref.empty and 'id' in mc_live_ref.columns:
+                l_cols = [c for c in ['id', 'live_points', 'live_minutes', 'live_goals', 'live_assists', 'live_bonus'] if c in mc_live_ref.columns]
+                mc_players_scored = pd.merge(mc_players_scored, mc_live_ref[l_cols], on='id', how='left')
+
+            for col in ['live_points', 'live_minutes', 'live_goals', 'live_assists', 'live_bonus']:
+                if col not in mc_players_scored.columns:
+                    mc_players_scored[col] = 0
+                else:
+                    mc_players_scored[col] = mc_players_scored[col].fillna(0).astype(int)
+
+            mc_players_scored['diff_pts'] = (mc_players_scored['live_points'] - mc_players_scored['custom_score']).round(2)
+
+            # Mnożniki obu zespołów w tym meczu
+            h_fix_row = mc_fix_df[mc_fix_df['team'] == home_id].iloc[0]
+            a_fix_row = mc_fix_df[mc_fix_df['team'] == away_id].iloc[0]
+
+            score_banner_txt = (
+                f"{int(sel_match['team_h_score'])} : {int(sel_match['team_a_score'])}"
+                if match_started_flag
+                else "VS"
+            )
+
+            match_header_html = (
+                f'<div style="background: linear-gradient(135deg, #1b1f3b 0%, #2b193d 50%, #1b1f3b 100%); '
+                f'border: 2px solid rgba(255,255,255,0.2); border-radius: 16px; padding: 18px 24px; margin: 12px 0 18px 0; '
+                f'color: #ffffff; font-family: Inter, sans-serif; box-shadow: 0 8px 24px rgba(0,0,0,0.3);">'
+                f'<div style="display: flex; justify-content: space-around; align-items: center; text-align: center; flex-wrap: wrap; gap: 16px;">'
+                f'<div style="flex: 1; min-width: 180px;">'
+                f'<div style="font-size: 11px; color: #00ff87; font-weight: 700; text-transform: uppercase;">Gospodarze (H)</div>'
+                f'<div style="font-size: 24px; font-weight: 800; margin: 4px 0;">{home_full}</div>'
+                f'<div style="font-size: 13px; color: #ced4da;">Mnożnik Ataku: <b>x{h_fix_row["att_fixture_mult"]:.2f}</b> &bull; Obrony: <b>x{h_fix_row["def_fixture_mult"]:.2f}</b></div>'
+                f'</div>'
+                f'<div style="background: rgba(0,0,0,0.4); padding: 10px 24px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.15);">'
+                f'<div style="font-size: 11px; color: {banner_status_color}; text-transform: uppercase; font-weight: 800; letter-spacing: 0.8px;">GW{match_gw} &bull; {banner_status_badge}</div>'
+                f'<div style="font-size: 30px; font-weight: 900; color: #02efff; letter-spacing: 2px; margin-top: 2px;">{score_banner_txt}</div>'
+                f'</div>'
+                f'<div style="flex: 1; min-width: 180px;">'
+                f'<div style="font-size: 11px; color: #ffd166; font-weight: 700; text-transform: uppercase;">Goście (A)</div>'
+                f'<div style="font-size: 24px; font-weight: 800; margin: 4px 0;">{away_full}</div>'
+                f'<div style="font-size: 13px; color: #ced4da;">Mnożnik Ataku: <b>x{a_fix_row["att_fixture_mult"]:.2f}</b> &bull; Obrony: <b>x{a_fix_row["def_fixture_mult"]:.2f}</b></div>'
+                f'</div>'
+                f'</div>'
+                f'</div>'
+            )
+            st.markdown(match_header_html, unsafe_allow_html=True)
+
+            # Funkcja pomocnicza renderująca pełną kadrę klubu w tym meczu (Pierwszy skład / Grający + Ławka / Kadra)
+            def render_team_match_column(club_short, club_full_name, is_match_started):
+                pos_rank = {'GKP': 1, 'DEF': 2, 'MID': 3, 'FWD': 4}
+                squad_all = mc_players_scored[mc_players_scored['club'] == club_short].copy()
+                squad_all['pos_rank'] = squad_all['position'].map(pos_rank)
+
+                # Wyodrębniamy wyjściową 11-stkę (jeśli mecz ruszył: gracze z >= 46 min lub top 11 wg minut i prognozy;
+                # przed meczem: top 11 wg prognozy i pewności minut)
+                if is_match_started and (squad_all['live_minutes'] > 0).any():
+                    played_df = squad_all[squad_all['live_minutes'] > 0].sort_values(
+                        by=['live_minutes', 'pos_rank', 'custom_score'], ascending=[False, True, False]
+                    )
+                    starters_part = played_df.head(11).sort_values(by=['pos_rank', 'custom_score'], ascending=[True, False])
+                    starter_ids = set(starters_part['id'].tolist())
+                    subs_and_rest = squad_all[~squad_all['id'].isin(starter_ids)].sort_values(
+                        by=['live_minutes', 'custom_score', 'pos_rank'], ascending=[False, False, True]
+                    )
+                else:
+                    starters_part = squad_all.sort_values(
+                        by=['custom_score', 'minutes_reliability'], ascending=[False, False]
+                    ).head(11).sort_values(by=['pos_rank', 'custom_score'], ascending=[True, False])
+                    starter_ids = set(starters_part['id'].tolist())
+                    subs_and_rest = squad_all[~squad_all['id'].isin(starter_ids)].sort_values(
+                        by=['custom_score', 'pos_rank'], ascending=[False, True]
+                    )
+
+                xi_pred_sum = round(starters_part['custom_score'].sum(), 2)
+                xi_live_sum = int(starters_part['live_points'].sum())
+                all_live_sum = int(squad_all['live_points'].sum())
+
+                st.markdown(f"### {club_full_name} (`{club_short}`)")
+                st.markdown(
+                    f"**11-stka:** Prognoza **`{xi_pred_sum:.2f} pkt`** vs LIVE **`{xi_live_sum} pkt`** "
+                    f"*(Cała kadra z ławką: **{all_live_sum} pkt**)*"
+                )
+
+                def format_squad_table(df_sub):
+                    tbl = df_sub[[
+                        'position', 'web_name', 'price', 'custom_score',
+                        'live_minutes', 'live_points', 'live_bonus', 'diff_pts'
+                    ]].rename(columns={
+                        'position': 'Poz.',
+                        'web_name': 'Piłkarz',
+                        'price': 'Cena',
+                        'custom_score': 'Prognoza',
+                        'live_minutes': 'Min.',
+                        'live_points': 'Pkt LIVE',
+                        'live_bonus': 'Bonus',
+                        'diff_pts': 'Bilans (+/-)'
+                    })
+                    return tbl
+
+                st.markdown("**🟢 Wyjściowa 11-stka (Podstawowy skład)**")
+                st.dataframe(format_squad_table(starters_part), use_container_width=True, hide_index=True, height=425)
+
+                # Wyróżnienie rezerwowych, którzy weszli z ławki w trakcie meczu (nawet na 1-10 minut!)
+                active_subs = subs_and_rest[subs_and_rest['live_minutes'] > 0]
+                if not active_subs.empty:
+                    st.markdown("**🔄 Zmiany / Rezerwowi, którzy weszli z ławki:**")
+                    st.dataframe(format_squad_table(active_subs), use_container_width=True, hide_index=True)
+
+                with st.expander(f"📋 Pozostali zawodnicy w kadrze {club_short} ({len(subs_and_rest)} graczy)", expanded=False):
+                    # Pokazujemy aktywnych zawodników z kadry (minuty w sezonie > 0 lub prognoza > 0)
+                    relevant_rest = subs_and_rest[(subs_and_rest['minutes'] > 0) | (subs_and_rest['live_minutes'] > 0) | (subs_and_rest['custom_score'] > 0)]
+                    st.dataframe(format_squad_table(relevant_rest), use_container_width=True, hide_index=True)
+
+            col_home, col_away = st.columns(2)
+            with col_home:
+                render_team_match_column(home_short, home_full, match_started_flag)
+            with col_away:
+                render_team_match_column(away_short, away_full, match_started_flag)
 
     # ZAKŁADKA 3: REKOMENDJE TRANSFEROWE
     with tab3:
