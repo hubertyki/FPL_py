@@ -1,10 +1,18 @@
 FPL_py
 
-Narzędzie analityczne i asystent do gry Fantasy Premier League (FPL) napisany w Pythonie z wykorzystaniem biblioteki Streamlit. Aplikacja pobiera dane z publicznego REST API Premier League, wylicza własne prognozy punktowe (xPts) dla zawodników oraz pozwala śledzić wyniki składu w trakcie trwającej kolejki.
+Narzędzie analityczne i asystent do gry Fantasy Premier League (FPL) napisany w Pythonie z wykorzystaniem biblioteki Streamlit. Aplikacja pobiera dane z publicznego REST API Premier League, wylicza własne prognozy punktowe (xPts) dla zawodników, pozwala śledzić wyniki składu w trakcie trwającej kolejki oraz ocenia jego potencjał względem optymalnego zestawienia AI.
 
 Funkcjonalności
 
 Podgląd kolejki na żywo: wizualizacja pierwszego składu oraz ławki rezerwowych w układzie boiska, zliczanie punktów, minut oraz bonusów w czasie rzeczywistym, a także porównanie bieżącego dorobku z prognozą przedmeczową.
+
+Skład Idealny i Ocena Składu AI (Team Rating):
+
+Dwuetapowy algorytm optymalizacyjny układający najmocniejszą 15-stkę (z uwzględnieniem budżetu £100.0m, limitu 3 graczy z jednego klubu, doboru optymalnej formacji oraz opaski kapitana), priorytetyzujący wyjściową jedenastkę, a pozostałe środki inwestujący w jakość ławki rezerwowych.
+
+Hybrydowy model działania: przed startem kolejki bazuje na prognozach przedmeczowych, a w trakcie spotkań dynamicznie aktualizuje się o rzeczywiste zdobycze z boiska.
+
+Wskaźnik Rating AI (%) na żywo porównujący przewidywany dorobek wyjściowej jedenastki użytkownika względem sufitu punktowego Składu Idealnego.
 
 Model predykcyjny (xPts):
 
