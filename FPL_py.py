@@ -373,9 +373,11 @@ def fetch_my_team(team_id, gameweek, analyzed_players_df, current_gw_players_df,
     my_squad = my_squad.rename(columns={'position_y': 'position'})
     return my_squad, bank_balance, transfer_cost
 
-def render_fpl_pitch_view(my_squad, current_gw):
+def render_fpl_pitch_view(my_squad, current_gw, is_ideal_view=False):
     """
     Renderuje wizualny widok boiska (Pitch View) stylizowany na oficjalną aplikację FPL.
+    Dla Składu Idealnego (is_ideal_view=True) wyświetla wyraźnie DWA oddzielne wskaźniki:
+    prognozę punktową (xPts) oraz punkty rzeczywiste (LIVE).
     """
     # Kolory koszulek / akcentów dla poszczególnych klubów Premier League
     club_colors = {
@@ -406,6 +408,27 @@ def render_fpl_pitch_view(my_squad, current_gw):
         pred_display = row['effective_curr_pred'] if not is_bench else row['curr_gw_pred']
         mins = row['live_minutes']
         bonus = row['live_bonus']
+
+        if is_ideal_view:
+            live_line = f"LIVE: {pts_display} pkt ({mins}')" if mins > 0 else "LIVE: Przed meczem"
+            if bonus > 0 and mins > 0:
+                live_line += f" +{bonus}B"
+            live_bg = "#00ff87" if mins > 0 else "#e9ecef"
+            live_color = "#1b1f3b" if mins > 0 else "#495057"
+            price_val = row.get('price', 0.0)
+            fixture_val = row.get('next_fixtures', '')
+
+            return (
+                f'<div style="background: rgba(255, 255, 255, 0.96); border-radius: 10px; width: 134px; '
+                f'text-align: center; box-shadow: 0 4px 10px rgba(0,0,0,0.35); overflow: hidden; '
+                f'font-family: Inter, sans-serif; margin: 4px; border: 1px solid rgba(255,255,255,0.4);">'
+                f'<div style="background: {jersey_color}; color: {text_on_jersey}; padding: 5px 4px; font-size: 11px; font-weight: 700; letter-spacing: 0.5px;">{club} {badge} &bull; £{price_val:.1f}m</div>'
+                f'<div style="padding: 5px 4px 3px 4px; color: #1a1a1a; font-weight: 700; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{row["web_name"]}</div>'
+                f'<div style="background: #2b193d; color: #02efff; font-weight: 800; font-size: 13px; padding: 3px 2px;">Prog: {pred_display:.1f} pkt</div>'
+                f'<div style="background: {live_bg}; color: {live_color}; font-weight: 800; font-size: 11px; padding: 3px 2px;">{live_line}</div>'
+                f'<div style="background: #f1f3f5; color: #495057; font-size: 10px; padding: 2px 2px; font-weight: 600;">{fixture_val}</div>'
+                f'</div>'
+            )
         
         status_text = f"{mins}'" if mins > 0 else "Przed"
         if bonus > 0:
@@ -435,12 +458,18 @@ def render_fpl_pitch_view(my_squad, current_gw):
 
     bench_cards = "".join([build_player_card(r, is_bench=True) for _, r in bench.iterrows()])
 
+    pitch_title = (
+        f'SKŁAD IDEALNY — KOLEJKA GW{current_gw} (PROGNOZA MODELU VS WYNIK RZECZYWISTY)'
+        if is_ideal_view else
+        f'PIERWSZY SKŁAD — KOLEJKA GW{current_gw} (NA ŻYWO)'
+    )
+
     pitch_html = (
         f'<div style="background: linear-gradient(180deg, #1b7a3d 0%, #239b4e 25%, #1b7a3d 50%, #239b4e 75%, #1b7a3d 100%); '
         f'border: 3px solid rgba(255,255,255,0.75); border-radius: 16px; padding: 18px 10px; position: relative; '
         f'box-shadow: inset 0 0 40px rgba(0,0,0,0.25); margin-bottom: 16px;">'
         f'<div style="text-align: center; color: rgba(255,255,255,0.9); font-size: 12px; font-weight: 700; letter-spacing: 1px; margin-bottom: 6px;">'
-        f'PIERWSZY SKŁAD — KOLEJKA GW{current_gw} (NA ŻYWO)</div>'
+        f'{pitch_title}</div>'
         f'{rows_html}'
         f'</div>'
         f'<div style="background: rgba(30, 35, 45, 0.85); border: 2px solid rgba(255,255,255,0.15); border-radius: 14px; padding: 12px 10px;">'
@@ -547,6 +576,234 @@ def get_all_15_replacements(my_squad, all_active_players, bank_balance, top_n=3)
             'candidates': candidates_list
         })
     return all_replacements
+
+def solve_optimal_squad(players_df, budget=100.0):
+    """
+    Dwuetapowy optymalizator 15-osobowego składu (Free Hit / Wildcard):
+    ETAP 1 (Priorytet): Maksymalizuje łączną prognozę wyjściowej 11-stki + Kapitana (2x),
+                        samodzielnie dobierając optymalną formację oraz opaskę (C),
+                        przy rezerwacji minimalnego wymaganego budżetu na 4 miejsca na ławce.
+    ETAP 2 (Bezpieczeństwo): Cały pozostały wolny budżet przeznacza na maksymalizację
+                             jakości (prognozy punktowej) 4 rezerwowych na ławce,
+                             aby zabezpieczyć skład przed rotacjami i kontuzjami.
+    """
+    valid = players_df[
+        (players_df['status'] == 'a') &
+        (players_df['chance_of_playing'] == 100.0) &
+        (players_df['custom_score'] > 0)
+    ].copy()
+
+    if valid.empty:
+        return None, 0.0, 0.0
+
+    # Pule kandydatów do wyjściowej 11-stki (najwyższe punkty + najlepsza opłacalność)
+    pools = {}
+    for pos, top_k in [('GKP', 10), ('DEF', 24), ('MID', 28), ('FWD', 18)]:
+        pos_df = valid[valid['position'] == pos]
+        top_pts = pos_df.sort_values(by='custom_score', ascending=False).head(top_k)
+        top_val = pos_df[pos_df['minutes'] >= 180].sort_values(by='value_ratio', ascending=False).head(10)
+        pools[pos] = pd.concat([top_pts, top_val]).drop_duplicates(subset=['id']).to_dict('records')
+
+    # Pule kandydatów na ławkę dla każdej pozycji (posortowane od najwyższej prognozy xPts)
+    bench_quality_pools = {
+        pos: valid[valid['position'] == pos].sort_values(by=['custom_score', 'price'], ascending=[False, True]).head(25).to_dict('records')
+        for pos in ['GKP', 'DEF', 'MID', 'FWD']
+    }
+
+    # Najtańsi aktywni gracze na każdą pozycję (tylko do wyliczenia minimalnej rezerwy na 4 miejsca na ławce)
+    min_pos_cost = {
+        pos: float(valid[valid['position'] == pos]['price'].min()) if not valid[valid['position'] == pos].empty else 4.5
+        for pos in ['GKP', 'DEF', 'MID', 'FWD']
+    }
+
+    legal_formations = [
+        (3, 4, 3), (3, 5, 2), (4, 4, 2), (4, 3, 3), (4, 5, 1), (5, 3, 2), (5, 4, 1)
+    ]
+
+    best_xi_score = -1.0
+    best_bench_score = -1.0
+    best_squad_rows = None
+    best_total_cost = 0.0
+
+    for n_def, n_mid, n_fwd in legal_formations:
+        bench_def_need = 5 - n_def
+        bench_mid_need = 5 - n_mid
+        bench_fwd_need = 3 - n_fwd
+
+        # Minimalny bufor budżetowy potrzebny, aby w ogóle dało się obsadzić 4 miejsca na ławce
+        min_bench_reserve = round(
+            min_pos_cost['GKP'] +
+            bench_def_need * min_pos_cost['DEF'] +
+            bench_mid_need * min_pos_cost['MID'] +
+            bench_fwd_need * min_pos_cost['FWD'],
+            1
+        )
+        max_xi_budget = round(budget - min_bench_reserve, 1)
+        if max_xi_budget <= 44.0:
+            continue
+
+        # Przeszukujemy różne wagi ceny, aby znaleźć absolutnie najmocniejszą 11-stkę
+        for price_penalty in [0.0, 0.05, 0.12, 0.20, 0.28, 0.36, 0.45, 0.58, 0.72]:
+            used_ids = set()
+            club_counts = {}
+            starters = []
+            starters_cost = 0.0
+            starter_reqs = [('GKP', 1), ('DEF', n_def), ('MID', n_mid), ('FWD', n_fwd)]
+            possible_starters = True
+
+            # ETAP 1A: Dobór wyjściowej 11-stki pod maksymalizację punktów
+            for pos, cnt in starter_reqs:
+                cands = sorted(
+                    pools[pos],
+                    key=lambda x: x['custom_score'] - (price_penalty * x['price']),
+                    reverse=True
+                )
+                added = 0
+                for p in cands:
+                    if added >= cnt:
+                        break
+                    if p['id'] in used_ids or club_counts.get(p['club'], 0) >= 3:
+                        continue
+                    slots_left_after = 11 - (len(starters) + 1)
+                    if starters_cost + p['price'] + (slots_left_after * 4.0) <= max_xi_budget + 1e-6:
+                        used_ids.add(p['id'])
+                        club_counts[p['club']] = club_counts.get(p['club'], 0) + 1
+                        starters.append(p)
+                        starters_cost = round(starters_cost + p['price'], 1)
+                        added += 1
+                if added < cnt:
+                    possible_starters = False
+                    break
+
+            if not possible_starters or len(starters) != 11:
+                continue
+
+            # ETAP 1B: Lokalna optymalizacja (upgrade każdego z 11 graczy za wolny budżet XI)
+            improved_xi = True
+            while improved_xi:
+                improved_xi = False
+                free_xi_cash = round(max_xi_budget - starters_cost, 1)
+                if free_xi_cash < 0.1:
+                    break
+                best_swap = None
+                best_gain = 0.001
+                for idx, curr_p in enumerate(starters):
+                    max_p_price = round(curr_p['price'] + free_xi_cash, 1)
+                    for cand in pools[curr_p['position']]:
+                        if cand['id'] in used_ids or cand['price'] > max_p_price:
+                            continue
+                        if cand['club'] != curr_p['club'] and club_counts.get(cand['club'], 0) >= 3:
+                            continue
+                        gain = cand['custom_score'] - curr_p['custom_score']
+                        if gain > best_gain:
+                            best_gain = gain
+                            best_swap = (idx, cand)
+                if best_swap is not None:
+                    idx, new_p = best_swap
+                    old_p = starters[idx]
+                    used_ids.remove(old_p['id'])
+                    club_counts[old_p['club']] -= 1
+                    used_ids.add(new_p['id'])
+                    club_counts[new_p['club']] = club_counts.get(new_p['club'], 0) + 1
+                    starters[idx] = new_p
+                    starters_cost = round(starters_cost - old_p['price'] + new_p['price'], 1)
+                    improved_xi = True
+
+            # ETAP 2: Z pozostałego budżetu układamy JAK NAJMOCNIEJSZĄ 4-osobową ławkę rezerwowych!
+            rem_bench_budget = round(budget - starters_cost, 1)
+            bench_slots = (
+                [('GKP', min_pos_cost['GKP'])] * 1 +
+                [('DEF', min_pos_cost['DEF'])] * bench_def_need +
+                [('MID', min_pos_cost['MID'])] * bench_mid_need +
+                [('FWD', min_pos_cost['FWD'])] * bench_fwd_need
+            )
+
+            bench_players = []
+            bench_cost = 0.0
+            possible_bench = True
+
+            for slot_idx, (b_pos, _) in enumerate(bench_slots):
+                # Minimalna kwota potrzebna na pozostałe miejsca na ławce po tym slocie
+                future_min_reserve = sum(cost for _, cost in bench_slots[slot_idx + 1:])
+                max_for_this_slot = round(rem_bench_budget - bench_cost - future_min_reserve, 1)
+
+                chosen_sub = None
+                for cand in bench_quality_pools[b_pos]:
+                    if cand['id'] in used_ids or cand['price'] > max_for_this_slot + 1e-6:
+                        continue
+                    if club_counts.get(cand['club'], 0) >= 3:
+                        continue
+                    chosen_sub = cand
+                    break
+
+                # Fallback na najtańszego dostępnego gracza z całej bazy, jeśli top25 się nie mieści
+                if chosen_sub is None:
+                    fallback_cands = valid[valid['position'] == b_pos].sort_values(by=['price', 'custom_score'], ascending=[True, False]).to_dict('records')
+                    for cand in fallback_cands:
+                        if cand['id'] in used_ids or cand['price'] > max_for_this_slot + 1e-6:
+                            continue
+                        if club_counts.get(cand['club'], 0) >= 3:
+                            continue
+                        chosen_sub = cand
+                        break
+
+                if chosen_sub is None:
+                    possible_bench = False
+                    break
+
+                used_ids.add(chosen_sub['id'])
+                club_counts[chosen_sub['club']] = club_counts.get(chosen_sub['club'], 0) + 1
+                bench_players.append(chosen_sub)
+                bench_cost = round(bench_cost + chosen_sub['price'], 1)
+
+            if not possible_bench or len(bench_players) != 4:
+                continue
+
+            # Automatyczny wybór Kapitana (C) i Wicekapitana (VC) z wyjściowej 11-stki
+            starters_sorted_cap = sorted(starters, key=lambda x: x['custom_score'], reverse=True)
+            cap_id = starters_sorted_cap[0]['id']
+            vc_id = starters_sorted_cap[1]['id']
+
+            # Suma punktów XI z wliczonym podwójnie Kapitanem (2x)
+            total_xi_pred = round(sum(p['custom_score'] for p in starters) + starters_sorted_cap[0]['custom_score'], 2)
+            total_bench_pred = round(sum(p['custom_score'] for p in bench_players), 2)
+
+            # Wybieramy skład z najwyższym wynikiem XI (+ Kapitan), a przy remisie z mocniejszą ławką
+            if (total_xi_pred > best_xi_score) or (total_xi_pred == best_xi_score and total_bench_pred > best_bench_score):
+                best_xi_score = total_xi_pred
+                best_bench_score = total_bench_pred
+                best_total_cost = round(starters_cost + bench_cost, 1)
+
+                pos_order = {'GKP': 1, 'DEF': 2, 'MID': 3, 'FWD': 4}
+                starters_ordered = sorted(starters, key=lambda x: pos_order[x['position']])
+                bench_ordered = sorted(bench_players, key=lambda x: (0 if x['position'] == 'GKP' else 1, -x['custom_score']))
+
+                combined_rows = []
+                for i, p in enumerate(starters_ordered, start=1):
+                    row = dict(p)
+                    row['position_x'] = i
+                    row['is_captain'] = (p['id'] == cap_id)
+                    row['is_vice_captain'] = (p['id'] == vc_id)
+                    row['multiplier'] = 2 if p['id'] == cap_id else 1
+                    row['curr_gw_pred'] = round(p['custom_score'], 2)
+                    row['effective_curr_pred'] = round(p['custom_score'] * row['multiplier'], 2)
+                    row['rola'] = "1. Skład (C)" if row['is_captain'] else ("1. Skład (VC)" if row['is_vice_captain'] else "1. Skład")
+                    combined_rows.append(row)
+
+                for i, p in enumerate(bench_ordered, start=12):
+                    row = dict(p)
+                    row['position_x'] = i
+                    row['is_captain'] = False
+                    row['is_vice_captain'] = False
+                    row['multiplier'] = 0
+                    row['curr_gw_pred'] = round(p['custom_score'], 2)
+                    row['effective_curr_pred'] = 0.0
+                    row['rola'] = "Ławka"
+                    combined_rows.append(row)
+
+                best_squad_rows = pd.DataFrame(combined_rows)
+
+    return best_squad_rows, best_xi_score, best_total_cost
 
 # =====================================================================
 # INTERFEJS UŻYTKOWNIKA (STREAMLIT UI)
@@ -677,6 +934,9 @@ def main():
 
     my_squad, bank, transfer_cost = fetch_my_team(team_id, current_gw, all_analyzed_players, curr_gw_analyzed, live_df)
 
+    # Wyliczamy Skład Idealny dla obecnej kolejki (current_gw) pod główny wskaźnik Team Rating AI
+    curr_ideal_squad_df, curr_ideal_pred, _ = solve_optimal_squad(curr_gw_analyzed, budget=100.0)
+
     # --- NAGŁÓWEK GŁÓWNY ---
     st.title("⚽ FPL_py — Twój Osobisty Asystent")
     st.markdown(f"Śledzenie na żywo: **GW{current_gw}** | Aktywna prognoza: **{gw_range_label}** ({lookahead_gws} kol.)")
@@ -697,6 +957,9 @@ def main():
         diff_played = round(net_live_pts - pred_played_pts, 1)
         completion_pct = min(max(net_live_pts / pred_starters_pts, 0.0), 1.0) if pred_starters_pts > 0 else 0.0
         pct_number = int(round((net_live_pts / pred_starters_pts) * 100)) if pred_starters_pts > 0 else 0
+
+        # Team Rating AI (%) dla obecnej kolejki względem Składu Idealnego (100%)
+        ai_rating_pct = round((pred_starters_pts / curr_ideal_pred) * 100, 1) if curr_ideal_pred > 0 else 0.0
         
         bench_pts = int(my_squad[my_squad['position_x'] > 11]['live_points'].sum())
         played_count = int(played_mask.sum())
@@ -723,10 +986,17 @@ def main():
             f'Pozostało w grze: <b>~{pred_remaining_pts} prog. pkt</b> &bull; Ławka: <b>{bench_pts} pkt</b> &bull; Bank: <b>£{bank:.1f}m</b>{hit_label}'
             f'</div>'
             f'</div>'
+            f'<div style="display: flex; gap: 10px; flex-wrap: wrap;">'
+            f'<div style="text-align: right; background: rgba(0,0,0,0.35); padding: 10px 16px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.15);">'
+            f'<div style="font-size: 11px; color: #adb5bd; text-transform: uppercase; font-weight: 700;">Ocena AI (GW{current_gw})</div>'
+            f'<div style="font-size: 26px; font-weight: 800; color: #02efff;">{ai_rating_pct}%</div>'
+            f'<div style="font-size: 12px; color: #dee2e6;">Ideał: <b>{curr_ideal_pred:.1f} pkt</b></div>'
+            f'</div>'
             f'<div style="text-align: right; background: rgba(0,0,0,0.35); padding: 10px 16px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.15);">'
             f'<div style="font-size: 11px; color: #adb5bd; text-transform: uppercase; font-weight: 700;">Realizacja planu GW{current_gw}</div>'
             f'<div style="font-size: 26px; font-weight: 800; color: #00ff87;">{pct_number}%</div>'
-            f'<div style="font-size: 12px; color: #dee2e6;">Bilans całkowity: <b>{diff_total:+.1f} pkt</b></div>'
+            f'<div style="font-size: 12px; color: #dee2e6;">Bilans: <b>{diff_total:+.1f} pkt</b></div>'
+            f'</div>'
             f'</div>'
             f'</div>'
             f'<div style="background: rgba(255,255,255,0.15); border-radius: 999px; height: 10px; width: 100%; margin-top: 14px; overflow: hidden;">'
@@ -736,8 +1006,8 @@ def main():
         )
         st.markdown(banner_html, unsafe_allow_html=True)
 
-        # Klasyczne 4 kafelki metryk (zachowane z wcześniejszej wersji)
-        kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+        # Klasyczne 5 kafelków metryk (w tym dedykowany kafelek Oceny AI)
+        kpi1, kpi2, kpi3, kpi4, kpi5 = st.columns(5)
         kpi1.metric(
             label=f"⚡ Punkty LIVE (GW{current_gw})",
             value=f"{net_live_pts} pkt",
@@ -750,11 +1020,17 @@ def main():
             delta=f"Grający: {pred_played_pts} | Przed: {pred_remaining_pts}"
         )
         kpi3.metric(
+            label=f"🤖 Rating AI (GW{current_gw})",
+            value=f"{ai_rating_pct}%",
+            delta=f"Ideał: {curr_ideal_pred:.1f} pkt (100%)",
+            help="Stosunek prognozy Twojej wyjściowej 11-stki (z kapitanem) do prognozy Składu Idealnego na tę kolejkę."
+        )
+        kpi4.metric(
             label="🪑 Punkty na ławce",
             value=f"{bench_pts} pkt",
             delta=f"Zagrali w 1. składzie: {played_count}/11"
         )
-        kpi4.metric(
+        kpi5.metric(
             label="💰 Budżet w banku",
             value=f"£{bank:.1f}m",
             delta=f"Koszt transferów: -{transfer_cost} pkt" if transfer_cost > 0 else "Bez ujemnych pkt"
@@ -763,8 +1039,9 @@ def main():
     st.divider()
 
     # --- ZAKŁADKI GŁÓWNE ---
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
         "👕 Twój Skład (Boisko i Kapitan)",
+        "🏆 Skład Idealny & Ocena AI",
         "🔄 Rekomendacje Transferowe",
         "🎯 Zastępstwa 1:1 (15 Miejsc)",
         "📊 Ranking Rynku",
@@ -833,8 +1110,162 @@ def main():
         else:
             st.warning("Nie udało się pobrać składu. Sprawdź poprawność Team ID w panelu po lewej.")
 
-    # ZAKŁADKA 2: REKOMENDJE TRANSFEROWE
+    # ZAKŁADKA 2 (NOWA): SKŁAD IDEALNY & OCENA SKŁADU AI (TEAM RATING)
     with tab2:
+        st.subheader("🏆 Skład Idealny (Optymalizator AI £100.0m) & Team Rating")
+        st.info(
+            "**Jak działa hybrydowy Skład Idealny?** Przed startem kolejki optymalizator bazuje wyłącznie na prognozach "
+            "przedmeczowych (`xPts`). W trakcie trwania kolejki model na bieżąco aktualizuje swoje wyliczenia o realne "
+            "wydarzenia z boiska — dzięki czemu Skład Idealny płynnie ewoluuje w **Drużynę Kolejki w budżecie £100.0m**, "
+            "a Twój **Rating AI (%)** pokazuje, jak blisko absolutnego sufitu punktowego jest Twój skład."
+        )
+
+        opt_col1, opt_col2 = st.columns([1, 2])
+        with opt_col1:
+            ideal_gw = st.number_input(
+                "Wybierz Gameweek dla Składu Idealnego",
+                min_value=1,
+                max_value=38,
+                value=current_gw,
+                step=1,
+                key="ideal_gw_selector"
+            )
+        with opt_col2:
+            ideal_budget = st.slider(
+                "Budżet Składu Idealnego (£m)",
+                min_value=95.0,
+                max_value=105.0,
+                value=100.0,
+                step=0.5,
+                help="Standardowy budżet startowy FPL wynosi £100.0m."
+            )
+
+        # Liczymy prognozę dla wybranego single-GW (ideal_gw)
+        ideal_fix_df = analyze_teams_and_fixtures(
+            fixtures_data, teams_df, ideal_gw, lookahead=1, form_window=form_window
+        )
+        ideal_players_base = prepare_players_dataframe(raw_data, ideal_fix_df)
+        ideal_players_scored = calculate_custom_score(
+            ideal_players_base, current_gw=current_gw, live_df=live_df, w_xgi=w_xgi, w_form=w_form, w_fixture=w_fixture
+        )
+
+        ideal_squad_df, ideal_total_pred, ideal_cost = solve_optimal_squad(ideal_players_scored, budget=ideal_budget)
+
+        if ideal_squad_df is not None:
+            # Dołączamy punkty LIVE (jeśli ideal_gw == current_gw) lub historyczne (jeśli ideal_gw < current_gw)
+            gw_live_ref = live_df if ideal_gw == current_gw else fetch_live_gameweek_points(ideal_gw)
+            if gw_live_ref is not None and not gw_live_ref.empty and 'id' in gw_live_ref.columns:
+                l_cols = [c for c in ['id', 'live_points', 'live_minutes', 'live_bonus'] if c in gw_live_ref.columns]
+                ideal_squad_df = pd.merge(ideal_squad_df, gw_live_ref[l_cols], on='id', how='left')
+
+            for col in ['live_points', 'live_minutes', 'live_bonus']:
+                if col not in ideal_squad_df.columns:
+                    ideal_squad_df[col] = 0
+                else:
+                    ideal_squad_df[col] = ideal_squad_df[col].fillna(0).astype(int)
+
+            ideal_squad_df['effective_live_pts'] = ideal_squad_df['live_points'] * ideal_squad_df['multiplier']
+            ideal_live_sum = int(ideal_squad_df[ideal_squad_df['position_x'] <= 11]['effective_live_pts'].sum())
+            ideal_diff_sum = round(ideal_live_sum - ideal_total_pred, 2)
+
+            # --- KARTA OCENY SKŁADU AI (TEAM RATING %) ---
+            if my_squad is not None:
+                # Obliczamy prognozę Twojego składu dokładnie dla wybranego ideal_gw (z Twoim kapitanem)
+                my_ideal_gw_map = dict(zip(ideal_players_scored['id'], ideal_players_scored['custom_score']))
+                my_starters = my_squad[my_squad['position_x'] <= 11].copy()
+                my_starters['gw_single_pred'] = my_starters['id'].map(my_ideal_gw_map).fillna(0.0)
+                my_xi_pred_total = round((my_starters['gw_single_pred'] * my_starters['multiplier']).sum(), 2)
+
+                team_rating_pct = round((my_xi_pred_total / ideal_total_pred) * 100, 1) if ideal_total_pred > 0 else 0.0
+                pts_gap = round(ideal_total_pred - my_xi_pred_total, 2)
+
+                if team_rating_pct >= 90:
+                    rating_grade = "ELITA (Poziom Wildcard / Free Hit)"
+                    rating_color = "#00ff87"
+                elif team_rating_pct >= 80:
+                    rating_grade = "BARDZO MOCNY SKŁAD"
+                    rating_color = "#02efff"
+                elif team_rating_pct >= 70:
+                    rating_grade = "SOLIDNY SKŁAD"
+                    rating_color = "#ffd166"
+                else:
+                    rating_grade = "WYMAGA WZMOCNIEŃ"
+                    rating_color = "#ff6b6b"
+
+                rating_banner = (
+                    f'<div style="background: linear-gradient(135deg, #1b1f3b 0%, #2b193d 55%, #123524 100%); '
+                    f'border: 2px solid {rating_color}; border-radius: 16px; padding: 18px 22px; margin: 10px 0 18px 0; '
+                    f'box-shadow: 0 8px 24px rgba(0,0,0,0.35); color: #ffffff; font-family: Inter, sans-serif;">'
+                    f'<div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">'
+                    f'<div>'
+                    f'<div style="font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; color: {rating_color}; font-weight: 700;">'
+                    f'🤖 OCENA SKŁADU AI (TEAM RATING) — GW{ideal_gw}</div>'
+                    f'<div style="font-size: 32px; font-weight: 900; margin-top: 4px; color: {rating_color};">'
+                    f'{team_rating_pct}% <span style="font-size: 16px; font-weight: 700; color: #f8f9fa;">({rating_grade})</span>'
+                    f'</div>'
+                    f'<div style="font-size: 13px; color: #dee2e6; margin-top: 4px;">'
+                    f'Twój skład (GW{ideal_gw}): <b>{my_xi_pred_total:.2f} prog. pkt</b> &nbsp;|&nbsp; '
+                    f'Skład Idealny (100%): <b>{ideal_total_pred:.2f} prog. pkt</b> &nbsp;|&nbsp; '
+                    f'Strata do ideału: <b>-{pts_gap:.2f} pkt</b>'
+                    f'</div>'
+                    f'</div>'
+                    f'<div style="display: flex; gap: 10px; flex-wrap: wrap;">'
+                    f'<div style="text-align: right; background: rgba(0,0,0,0.35); padding: 10px 16px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.15);">'
+                    f'<div style="font-size: 11px; color: #adb5bd; text-transform: uppercase; font-weight: 700;">Suma Składu Idealnego</div>'
+                    f'<div style="font-size: 18px; font-weight: 800; color: #02efff;">Prog: {ideal_total_pred:.2f} pkt</div>'
+                    f'<div style="font-size: 18px; font-weight: 800; color: #00ff87;">LIVE: {ideal_live_sum} pkt <span style="font-size: 12px; font-weight: 600;">({ideal_diff_sum:+.1f})</span></div>'
+                    f'</div>'
+                    f'<div style="text-align: right; background: rgba(0,0,0,0.35); padding: 10px 16px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.15);">'
+                    f'<div style="font-size: 11px; color: #adb5bd; text-transform: uppercase; font-weight: 700;">Budżet 15-stki</div>'
+                    f'<div style="font-size: 20px; font-weight: 800; color: #ffffff;">£{ideal_cost:.1f}m</div>'
+                    f'<div style="font-size: 12px; color: #adb5bd;">Limit: £{ideal_budget:.1f}m</div>'
+                    f'</div>'
+                    f'</div>'
+                    f'</div>'
+                    f'</div>'
+                )
+                st.markdown(rating_banner, unsafe_allow_html=True)
+
+            # Formacja wyjściowej 11-stki składu idealnego
+            xi_ideal = ideal_squad_df[ideal_squad_df['position_x'] <= 11]
+            bench_ideal = ideal_squad_df[ideal_squad_df['position_x'] > 11]
+            f_def = int((xi_ideal['position'] == 'DEF').sum())
+            f_mid = int((xi_ideal['position'] == 'MID').sum())
+            f_fwd = int((xi_ideal['position'] == 'FWD').sum())
+            bench_pred_sum = round(bench_ideal['curr_gw_pred'].sum(), 2)
+            bench_live_sum = int(bench_ideal['live_points'].sum())
+            st.markdown(
+                f"**Optymalna formacja:** `{f_def}-{f_mid}-{f_fwd}` | "
+                f"**Suma 11-stki (z C):** Prognoza **`{ideal_total_pred:.2f} pkt`** vs Rzeczywiste **`{ideal_live_sum} pkt`** | "
+                f"**Ławka (4 graczy):** Prognoza `{bench_pred_sum:.2f} pkt` vs Rzeczywiste `{bench_live_sum} pkt`"
+            )
+
+            # Widok boiska dla Składu Idealnego z wyraźnym rozróżnieniem Prognozy i LIVE
+            render_fpl_pitch_view(ideal_squad_df, ideal_gw, is_ideal_view=True)
+
+            with st.expander(f"📋 Szczegółowa tabela Składu Idealnego (GW{ideal_gw})", expanded=False):
+                ideal_table = ideal_squad_df[[
+                    'rola', 'web_name', 'club', 'position', 'price', 'next_fixtures',
+                    'minutes_reliability', 'xGI_per_90', 'curr_gw_pred', 'effective_curr_pred', 'effective_live_pts'
+                ]].rename(columns={
+                    'rola': 'Rola',
+                    'web_name': 'Piłkarz',
+                    'club': 'Klub',
+                    'position': 'Poz.',
+                    'price': 'Cena (£m)',
+                    'next_fixtures': f'Mecz GW{ideal_gw}',
+                    'minutes_reliability': 'Pewność min.',
+                    'xGI_per_90': 'xGI/90',
+                    'curr_gw_pred': 'Prognoza (1x)',
+                    'effective_curr_pred': 'Prognoza (z C)',
+                    'effective_live_pts': f'Pkt LIVE GW{ideal_gw}'
+                })
+                st.dataframe(ideal_table, use_container_width=True, hide_index=True)
+        else:
+            st.warning("Brak wystarczających danych do wyznaczenia składu idealnego dla wybranej kolejki.")
+
+    # ZAKŁADKA 3: REKOMENDJE TRANSFEROWE
+    with tab3:
         if my_squad is not None:
             st.subheader(f"Sugerowane ruchy na okres {gw_range_label} (Budżet w banku: £{bank:.1f}m)")
             suggestions_by_pos = get_transfer_suggestions(my_squad, active_players, bank)
@@ -860,8 +1291,8 @@ def main():
         else:
             st.warning("Wpisz poprawne Team ID w panelu bocznym, aby wygenerować transfery.")
 
-    # ZAKŁADKA 3: ZASTĘPSTWA 1:1 DLA KAŻDEGO Z 15 MIEJSC W SKŁADZIE
-    with tab3:
+    # ZAKŁADKA 4: ZASTĘPSTWA 1:1 DLA KAŻDEGO Z 15 MIEJSC W SKŁADZIE
+    with tab4:
         if my_squad is not None:
             st.subheader(f"🎯 Wizualna Matryca Transferowa 1:1 — Twój Skład vs Propozycje ({gw_range_label})")
             st.caption(
@@ -949,8 +1380,8 @@ def main():
         else:
             st.warning("Wpisz poprawne Team ID w panelu bocznym, aby zobaczyć zastępstwa dla swojego składu.")
 
-    # ZAKŁADKA 4: SKAUTING RYNKU
-    with tab4:
+    # ZAKŁADKA 5: SKAUTING RYNKU
+    with tab5:
         st.subheader(f"Ranking Rynku — Prognoza na {gw_range_label}")
         st.caption(f"Dane na bazie aktualnych statystyk sezonu oraz terminarza dla {gw_range_label}.")
         f_col1, f_col2, f_col3 = st.columns(3)
@@ -991,8 +1422,8 @@ def main():
 
         st.dataframe(display_market, use_container_width=True, hide_index=True, height=550)
 
-    # ZAKŁADKA 5: SIŁA DRUŻYN I TERMINARZ
-    with tab5:
+    # ZAKŁADKA 6: SIŁA DRUŻYN I TERMINARZ
+    with tab6:
         st.subheader(f"Forma ofensywna i defensywna klubów (ostatnie {form_window} m.) — Ocena pod {gw_range_label}")
         st.caption("Mnożnik > 1.00 oznacza sprzyjający kalendarz; < 1.00 oznacza trudnych rywali.")
         display_teams = fixture_analysis_df[[
@@ -1007,8 +1438,8 @@ def main():
         })
         st.dataframe(display_teams, use_container_width=True, hide_index=True)
 
-    # ZAKŁADKA 6: WERYFIKACJA CAŁEJ LIGI (WSZYSCY PIŁKARZE: PROGNOZA VS PUNKTY LIVE)
-    with tab6:
+    # ZAKŁADKA 7: WERYFIKACJA CAŁEJ LIGI (WSZYSCY PIŁKARZE: PROGNOZA VS PUNKTY LIVE)
+    with tab7:
         st.subheader(f"⚡ Wszyscy piłkarze Premier League — Prognoza vs Rzeczywiste punkty LIVE (GW{current_gw})")
         st.caption("Porównaj wyliczone wskaźniki modelu z faktycznym dorobkiem punktowym w trwającej kolejce dla całej ligi.")
 
